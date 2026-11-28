@@ -26,6 +26,25 @@ if (EMAIL_ENABLED) {
                 pass: process.env.SMTP_PASS
             }
         });
+        // Add a plain-text part and Reply-To to reduce spam scoring
+        const rawSendMail = emailTransporter.sendMail.bind(emailTransporter);
+        emailTransporter.sendMail = (opts, cb) => {
+            const o = { ...opts };
+            if (o.html && !o.text) {
+                o.text = o.html
+                    .replace(/<(style|script)[\s\S]*?<\/\1>/gi, '')
+                    .replace(/<img[^>]*>/gi, '')
+                    .replace(/<a [^>]*href="([^"]+)"[^>]*>([\s\S]*?)<\/a>/gi, '$2: $1')
+                    .replace(/<\/(p|div|h\d|tr)>|<br\s*\/?>/gi, '\n')
+                    .replace(/<[^>]+>/g, '')
+                    .replace(/&amp;/g, '&')
+                    .replace(/[ \t]+/g, ' ')
+                    .replace(/\n\s*\n+/g, '\n\n')
+                    .trim();
+            }
+            if (!o.replyTo && process.env.SMTP_USER) o.replyTo = process.env.SMTP_USER;
+            return rawSendMail(o, cb);
+        };
         console.log('✅ Email transporter initialized');
     } catch (err) {
         console.error('❌ Failed to initialize email transporter:', err.message);
@@ -199,8 +218,8 @@ exports.sendBookingApprovalRequestEmail = async (bookingData) => {
 
         const buttonsHtml = `
                         <div style="text-align:center;margin:30px 0;">
-                            <a href="${confirmUrl}" style="display:inline-block;background-color:#4CAF50;color:white;padding:12px 30px;text-decoration:none;border-radius:5px;margin:5px;font-weight:bold;">✅ Confirm Booking</a>
-                            <a href="${cancelUrl}" style="display:inline-block;background-color:#F44336;color:white;padding:12px 30px;text-decoration:none;border-radius:5px;margin:5px;font-weight:bold;">❌ Cancel Booking</a>
+                            <a href="${confirmUrl}" style="display:inline-block;background-color:#4CAF50;color:white;padding:12px 30px;text-decoration:none;border-radius:5px;margin:5px;font-weight:bold;">Confirm Booking</a>
+                            <a href="${cancelUrl}" style="display:inline-block;background-color:#F44336;color:white;padding:12px 30px;text-decoration:none;border-radius:5px;margin:5px;font-weight:bold;">Cancel Booking</a>
                         </div>
                 `;
 
@@ -260,7 +279,7 @@ function getActionButtons(bookingkey, token, showCancel = true, showChange = tru
     if (showChange) {
         buttonsHtml += `
             <a href="${changeUrl}" style="display: inline-block; background-color: #FF9800; color: white; padding: 12px 30px; text-decoration: none; border-radius: 5px; margin: 5px; font-weight: bold;">
-                📝 Change Booking
+                Change Booking
             </a>
         `;
     }
@@ -268,7 +287,7 @@ function getActionButtons(bookingkey, token, showCancel = true, showChange = tru
     if (showCancel) {
         buttonsHtml += `
             <a href="${cancelUrl}" style="display: inline-block; background-color: #F44336; color: white; padding: 12px 30px; text-decoration: none; border-radius: 5px; margin: 5px; font-weight: bold;">
-                ❌ Cancel Booking
+                Cancel Booking
             </a>
         `;
     }
@@ -343,7 +362,7 @@ exports.sendBookingEmail = async (bookingData) => {
           
           <hr style="margin: 30px 0; border: none; border-top: 1px solid #ddd;">
           <p style="color: #999; font-size: 12px; text-align: center;">
-            This is an automated message. Please do not reply directly to this email.
+            This is an automated booking message. You can reply to this email if you need help.
           </p>
         </div>
       `
