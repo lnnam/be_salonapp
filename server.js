@@ -10,7 +10,8 @@ var corsOptions = {
 app.use(cors(corsOptions));
 
 // parse requests of content-type - application/json
-app.use(express.json());
+// TEST ONLY: raised from the 100kb default so base64 receipt photos fit.
+app.use(express.json({ limit: '10mb' }));
 
 // parse requests of content-type - application/x-www-form-urlencoded
 app.use(express.urlencoded({ extended: true }));
@@ -52,6 +53,7 @@ startServer(DEFAULT_PORT);
 
 
 require('./app/routes/auth.routes')(app);
+require('./app/routes/expenses.routes')(app);
 require('./app/routes/booking.routes')(app);
 require('./app/routes/contact.routes')(app);
 require('./app/routes/common.routes')(app);

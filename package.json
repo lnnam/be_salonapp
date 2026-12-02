@@ -2,9 +2,13 @@
   "name": "salonapi",
   "version": "1.0.0",
   "description": "This is backend for salon app",
+  "engines": {
+    "node": "20.x"
+  },
   "main": "index.js",
   "scripts": {
-    "test": "hello world"
+    "test": "hello world",
+    "start": "node server.js"
   },
   "author": "",
   "license": "ISC",

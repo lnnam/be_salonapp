@@ -66,6 +66,161 @@ function parseServiceDurationToMinutes(rawDuration) {
   return 45;
 }
 
+// ✅ Serialises booking saves inside this Node process. The database
+// tables are MyISAM, so transactions and SELECT ... FOR UPDATE are
+// silently ignored by MySQL — the database cannot serialise concurrent
+// saves. Without this, two saves for the last place at the same time
+// both pass the cap check and both insert (verified 2026-11-28: two
+// concurrent saves at 14:00 both returned 201, peak became 4). One
+// process = one queue, so saves run one at a time from check to commit.
+// This does NOT help if the backend ever runs as several processes or
+// servers — then the tables must become InnoDB instead (see
+// checkWriteCap). The lock is only held for the check + write, not for
+// notifications, and saves are infrequent, so the queue stays short.
+let saveLock = Promise.resolve();
+function acquireSaveLock() {
+  let release;
+  const next = new Promise((resolve) => { release = resolve; });
+  const acquired = saveLock.then(() => release);
+  saveLock = saveLock.then(() => next);
+  return acquired;
+}
+
+// ✅ Write-side cap check — closes the hole where the availability READ
+// said "full" but a direct save still created the booking (a 4th booking
+// at a full slot returned 201). Mirrors getAvailability_v4 exactly:
+//   - staff count from tblsetting.num_staff_for_autobooking (default 3)
+//   - total peak = max confirmed/pending, non-deactivated bookings busy at
+//     any instant inside [start, end); overlapping bookings count, a
+//     back-to-back booking (ends exactly when the new one starts) does not
+//   - named staff: that staff member must have no overlapping booking
+//   - cancelled bookings and deactivated rows never count
+// The check MUST run inside a READ COMMITTED transaction opened by the
+// caller. The first statement locks the single tblsetting row (FOR
+// UPDATE), which serialises concurrent saves on InnoDB — there is no
+// booking row to lock when a slot is still empty — and the overlapping
+// booking rows are locked too, so a second writer that waited then
+// re-reads the counts as current reads and sees the first writer's
+// committed rows. NOTE: this database's tables are MyISAM, where
+// transactions and row locks are silently ignored, so on THIS stack the
+// transaction alone does not serialise anything — the process mutex in
+// acquireSaveLock (held from before this check until the write commits)
+// is what actually stops two simultaneous saves. The transaction and
+// locks are kept so the same code is also correct if the tables ever
+// become InnoDB. A direct database write that bypasses this API is the
+// only way left to overbook.
+async function checkWriteCap({ transaction, staffkey, bookingStart, bookingEnd, numBookings, excludePkey }) {
+  const dateOnly = String(bookingStart).slice(0, 10);
+  const startTime = String(bookingStart).slice(11, 19);
+  const endTime = String(bookingEnd).slice(11, 19);
+  const n = Math.max(Number(numBookings) || 1, 1);
+  const namedKey = Number(staffkey) || 0;
+
+  // Lock the settings row first: it gives us the staff count and
+  // serialises concurrent saves.
+  let staffCount = 3;
+  const settings = await db.sequelize.query(
+    "SELECT num_staff_for_autobooking FROM tblsetting ORDER BY pkey LIMIT 1 FOR UPDATE",
+    { type: db.sequelize.QueryTypes.SELECT, transaction }
+  );
+  if (settings && settings.length > 0) {
+    const c = Number(settings[0].num_staff_for_autobooking);
+    if (!Number.isNaN(c) && c >= 1) staffCount = c;
+  }
+
+  // Past-closing guard — same rule as getAvailability_v4: a service must
+  // finish by the 18:00 closing time, so the latest 45-minute start is
+  // 17:15. The availability read already blocks these slots, but a
+  // direct save used to accept them (a 17:30 save returned 201 and made
+  // a booking running to 18:15). bookingEnd is "YYYY-MM-DD HH:MM:SS";
+  // endTime "18:00:00" itself is allowed (ends exactly at closing).
+  if (endTime > "18:00:00") {
+    return { ok: false, reason: "past_closing", message: "This time runs past the 18:00 closing time", staffCount, peak: 0 };
+  }
+
+  const exclude = excludePkey ? " AND b.pkey <> :excludePkey" : "";
+  const exclude2 = excludePkey ? " AND b2.pkey <> :excludePkey AND b3.pkey <> :excludePkey" : "";
+  const replacements = {
+    date: dateOnly,
+    startTime,
+    endTime,
+    ...(excludePkey ? { excludePkey: Number(excludePkey) } : {}),
+  };
+
+  // Lock every live booking overlapping the requested window.
+  await db.sequelize.query(
+    `SELECT pkey FROM tblbooking b
+      WHERE b.dateinactivated IS NULL
+        AND b.status IN ('confirmed', 'pending')
+        AND b.date = :date
+        AND TIME(b.bookingstart) < :endTime
+        AND TIME(b.bookingend) > :startTime${exclude}
+      FOR UPDATE`,
+    { replacements, type: db.sequelize.QueryTypes.SELECT, transaction }
+  );
+
+  // Total peak — the same two-branch MAX as getAvailability_v4.
+  const peakRows = await db.sequelize.query(
+    `SELECT COALESCE(MAX(t.busy_count), 0) AS peak FROM (
+        SELECT COUNT(*) AS busy_count
+        FROM tblbooking b
+        WHERE b.dateinactivated IS NULL
+          AND b.status IN ('confirmed', 'pending')
+          AND b.date = :date
+          AND TIME(b.bookingstart) <= :startTime
+          AND TIME(b.bookingend) > :startTime${exclude}
+        UNION ALL
+        SELECT COUNT(*) AS busy_count
+        FROM tblbooking b2
+        JOIN tblbooking b3
+          ON b3.dateinactivated IS NULL
+         AND b3.status IN ('confirmed', 'pending')
+         AND b3.date = :date
+        WHERE b2.dateinactivated IS NULL
+          AND b2.status IN ('confirmed', 'pending')
+          AND b2.date = :date
+          AND TIME(b2.bookingstart) >= :startTime
+          AND TIME(b2.bookingstart) < :endTime
+          AND TIME(b3.bookingstart) <= TIME(b2.bookingstart)
+          AND TIME(b3.bookingend) > TIME(b2.bookingstart)${exclude2}
+        GROUP BY b2.pkey
+      ) t`,
+    { replacements, type: db.sequelize.QueryTypes.SELECT, transaction }
+  );
+  const peak = peakRows && peakRows.length > 0 ? Number(peakRows[0].peak) || 0 : 0;
+
+  // Named-staff clash — same overlap test as getAvailability_v4.
+  let namedBusy = 0;
+  if (namedKey > 0) {
+    const namedRows = await db.sequelize.query(
+      `SELECT COUNT(*) AS c FROM tblbooking b
+        WHERE b.dateinactivated IS NULL
+          AND b.status IN ('confirmed', 'pending')
+          AND b.staffkey = :staffkey
+          AND b.date = :date
+          AND TIME(b.bookingstart) < :endTime
+          AND TIME(b.bookingend) > :startTime${exclude}
+        FOR UPDATE`,
+      { replacements: { ...replacements, staffkey: namedKey }, type: db.sequelize.QueryTypes.SELECT, transaction }
+    );
+    namedBusy = namedRows && namedRows.length > 0 ? Number(namedRows[0].c) || 0 : 0;
+  }
+
+  // Decide. The batch of n identical bookings all occupies the same
+  // window, so it adds n to the peak; one named staff member cannot take
+  // more than one of them (they would overlap each other).
+  if (peak + n > staffCount) {
+    return { ok: false, reason: "fully_booked", message: `This time is fully booked — all ${staffCount} staff are busy at this time`, staffCount, peak };
+  }
+  if (namedKey > 0 && n > 1) {
+    return { ok: false, reason: "staff_busy", message: "Cannot book the same staff member for more than one booking at the same time", staffCount, peak };
+  }
+  if (namedBusy > 0) {
+    return { ok: false, reason: "staff_busy", message: "This staff member is already booked at this time", staffCount, peak };
+  }
+  return { ok: true, staffCount, peak };
+}
+
 
 exports._booking_list = async (req, res) => {
   try {
@@ -171,6 +326,11 @@ exports._booking_listcustomer = async (req, res) => {
 
 exports._booking_save = async (req, res) => {
   console.log("Received booking save request:", req.body);
+  // Write transaction for the cap check + save (see checkWriteCap).
+  // Opened once the requested window is known; rolled back on error.
+  let writeTx = null;
+  let writeTxCommitted = false;
+  let releaseSaveLock = null;
 
   try {
     const {
@@ -187,12 +347,18 @@ exports._booking_save = async (req, res) => {
       staffname,
       servicename,
       userkey,
-      numbooking
+      numbooking,
+      price
     } = req.body;
 
-    if (!servicekey || !staffkey || !datetime) {
+    if (!servicekey || staffkey === undefined || staffkey === null || staffkey === '' || !datetime) {
       return res.status(400).json({ error: "Missing required fields" });
     }
+
+    // tblbooking.price is NOT NULL with no default, so an INSERT that omits
+    // it fails on strict-mode servers ("Field 'price' doesn't have a default
+    // value"). Default to 0 when the caller sends no price.
+    const bookingPrice = (price === undefined || price === null || price === '') ? 0 : Number(price) || 0;
 
     let resolvedCustomerKey = customerkey && Number(customerkey) > 0 ? Number(customerkey) : null;
     const isUpdating = bookingkey && Number(bookingkey) > 0;
@@ -312,6 +478,42 @@ exports._booking_save = async (req, res) => {
     let newBookingKey = bookingkey;
     let isNewBooking = false;
 
+    // Number of identical bookings this request creates (the owner flow
+    // can ask for more than one); an update always changes one booking.
+    const numBookingsToCreate = isUpdating
+      ? 1
+      : Math.min(Math.max(Number(numbooking) || 1, 1), 10);
+
+    // ✅ Write-side cap check (see checkWriteCap): re-check the cap
+    // inside the same transaction as the write below, so a direct save
+    // cannot overbook a full slot. On rejection nothing is saved.
+    // Serialise saves in this process (see acquireSaveLock): the
+    // MyISAM tables cannot lock, so the mutex is what stops two
+    // simultaneous saves for the last place both getting in.
+    releaseSaveLock = await acquireSaveLock();
+    writeTx = await db.sequelize.transaction({
+      isolationLevel: db.Sequelize.Transaction.ISOLATION_LEVELS.READ_COMMITTED,
+    });
+    const capCheck = await checkWriteCap({
+      transaction: writeTx,
+      staffkey,
+      bookingStart,
+      bookingEnd: bookingEndStr,
+      numBookings: numBookingsToCreate,
+      excludePkey: isUpdating ? Number(bookingkey) : null,
+    });
+    if (!capCheck.ok) {
+      try { await writeTx.rollback(); } catch (_) { /* already rolled back */ }
+      writeTx = null;
+      if (releaseSaveLock) { releaseSaveLock(); releaseSaveLock = null; }
+      return res.status(409).json({
+        error: capCheck.message,
+        reason: capCheck.reason,
+        staff_count: capCheck.staffCount,
+        busy_staff: capCheck.peak,
+      });
+    }
+
     if (isUpdating) {
       // UPDATE existing booking
       console.log('📝 Updating booking:', bookingkey, 'with customerkey:', resolvedCustomerKey);
@@ -394,7 +596,13 @@ exports._booking_save = async (req, res) => {
           userkey,
         },
         type: db.sequelize.QueryTypes.UPDATE,
+        transaction: writeTx,
       });
+
+      // ✅ Cap check passed and the row is written — commit the save.
+      await writeTx.commit();
+      writeTxCommitted = true;
+      releaseSaveLock(); releaseSaveLock = null;
 
       newBookingKey = Number(bookingkey);
 
@@ -480,7 +688,7 @@ exports._booking_save = async (req, res) => {
       console.log('✨ Creating new booking(s) with customerkey:', resolvedCustomerKey, 'numbooking:', numbooking);
 
       // Validate numbooking is between 1 and 10
-      const numBookingsToCreate = Math.min(Math.max(Number(numbooking) || 1, 1), 10);
+      // (numBookingsToCreate was validated above, before the cap check)
       console.log('📊 Creating', numBookingsToCreate, 'booking(s)');
 
       const createdBookingKeys = [];
@@ -491,11 +699,11 @@ exports._booking_save = async (req, res) => {
           INSERT INTO tblbooking 
           (customerkey, servicekey, staffkey, date, datetime, bookingstart, bookingend, 
            customeremail, customerphone,
-           dateactivated, note, customername, staffname, servicename, userkey, createdby)
+           dateactivated, note, customername, staffname, servicename, userkey, createdby, price)
           VALUES 
           (:customerkey, :servicekey, :staffkey,  DATE(:datetime), :datetime, :bookingstart, :bookingend, 
            :customeremail, :customerphone,
-           NOW(), :note, :customername, :staffname, :servicename, :userkey, 'salon')
+           NOW(), :note, :customername, :staffname, :servicename, :userkey, 'salon', :price)
         `;
 
         const objstore = await db.sequelize.query(insertQuery, {
@@ -513,8 +721,10 @@ exports._booking_save = async (req, res) => {
             staffname,
             servicename,
             userkey,
+            price: bookingPrice,
           },
           type: db.sequelize.QueryTypes.INSERT,
+          transaction: writeTx,
         });
 
         const bookingKey = objstore[0];
@@ -530,9 +740,15 @@ exports._booking_save = async (req, res) => {
         "UPDATE tblcustomer SET numbooking = numbooking + :count WHERE pkey = :customerkey",
         {
           replacements: { customerkey: resolvedCustomerKey, count: numBookingsToCreate },
-          type: db.sequelize.QueryTypes.UPDATE
+          type: db.sequelize.QueryTypes.UPDATE,
+          transaction: writeTx,
         }
       );
+
+      // ✅ Cap check passed and the rows are written — commit the save.
+      await writeTx.commit();
+      writeTxCommitted = true;
+      releaseSaveLock(); releaseSaveLock = null;
 
       console.log('✅ Incremented numbooking for customer:', resolvedCustomerKey, 'by', numBookingsToCreate);
 
@@ -645,6 +861,10 @@ exports._booking_save = async (req, res) => {
     });
 
   } catch (err) {
+    if (writeTx && !writeTxCommitted) {
+      try { await writeTx.rollback(); } catch (_) { /* already rolled back */ }
+    }
+    if (releaseSaveLock) { releaseSaveLock(); releaseSaveLock = null; }
     console.error("Database Save Error:", err);
     res.status(500).json({ error: "Internal Server Error", details: err.message });
   }
@@ -669,6 +889,12 @@ exports._booking_del = async (req, res) => {
         type: db.sequelize.QueryTypes.SELECT
       }
     );
+
+    // No such booking at all — do not report success for a delete that
+    // deleted nothing (previously this returned 200 either way).
+    if (!bookingDetails || bookingDetails.length === 0) {
+      return res.status(404).json({ error: "Booking not found" });
+    }
 
     const updateQuery = `
       UPDATE tblbooking
@@ -768,7 +994,7 @@ exports._customer_cancel_booking = async (req, res) => {
     // Get booking details for notification
     const bookingCheck = await db.sequelize.query(
       `SELECT pkey, customerkey, datetime, bookingstart, customername, customeremail, 
-              customerphone, servicename, staffname
+              customerphone, servicename, staffname, status
        FROM tblbooking 
        WHERE pkey = :bookingkey 
          AND customerkey = :customerkey 
@@ -787,6 +1013,11 @@ exports._customer_cancel_booking = async (req, res) => {
     }
 
     const booking = bookingCheck[0];
+
+    // Already cancelled — say so instead of reporting another success.
+    if (booking.status === 'cancelled') {
+      return res.status(400).json({ error: "Booking is already cancelled" });
+    }
 
     const bookingTime = new Date(booking.bookingstart || booking.datetime);
     if (bookingTime < new Date()) {
@@ -1109,17 +1340,83 @@ exports._getavailability = async (req, res) => {
       return res.status(404).json({ message: "No availability found" });
     }
 
-    // ✅ Format rows
-    const formatted = rows.map(r => ({
-      date: r.date,
-      staffkey: r.staffkey,
-      slot_time: r.slot_time,
-      available: !!r.available,
-    }));
+    // ✅ Settings needed to explain WHY a slot is blocked (Issue 4).
+    // The procedure already returns busy_staff per slot; the controller
+    // turns it into a short machine-readable reason the app can show.
+    let staffCount = 3;
+    let closeTime = "18:00:00";
+    let leadMinutes = 45;
+    let serviceDuration = 45;
+    try {
+      const settings = await db.sequelize.query(
+        "SELECT num_staff_for_autobooking, time_close, booking_lead_time FROM tblsetting ORDER BY pkey LIMIT 1",
+        { type: db.sequelize.QueryTypes.SELECT }
+      );
+      if (settings && settings.length > 0) {
+        if (settings[0].num_staff_for_autobooking) staffCount = Number(settings[0].num_staff_for_autobooking) || 3;
+        if (settings[0].time_close) closeTime = String(settings[0].time_close);
+        if (settings[0].booking_lead_time != null) leadMinutes = Number(settings[0].booking_lead_time) || 0;
+      }
+      if (servicekey) {
+        const svc = await db.sequelize.query(
+          "SELECT duration FROM tblservice WHERE pkey = :servicekey LIMIT 1",
+          { replacements: { servicekey }, type: db.sequelize.QueryTypes.SELECT }
+        );
+        if (svc && svc.length > 0 && svc[0].duration) {
+          const d = Number(svc[0].duration);
+          if (!Number.isNaN(d) && d > 0) serviceDuration = d;
+        }
+      }
+    } catch (e) {
+      console.warn("Could not load settings for availability reasons, using defaults:", e.message);
+    }
+
+    // ✅ Format rows, with a reason for every blocked slot:
+    //   null          - slot is available
+    //   fully_booked  - all staff are busy at this time (busy_staff >= staff count)
+    //   staff_busy    - the chosen staff member is already booked, but others may be free
+    //   past_closing  - the service would end after closing time
+    //   too_soon      - same-day slot inside the booking lead time
+    //   unavailable   - blocked for another reason
+    const now = new Date();
+    const isToday = p_date === now.toISOString().split("T")[0];
+    const earliestBookable = new Date(now.getTime() + leadMinutes * 60000);
+    const [closeH, closeM] = closeTime.split(":").map((v) => parseInt(v, 10) || 0);
+    const formatted = rows.map(r => {
+      const available = !!r.available;
+      const busyStaff = (r.busy_staff == null ? 0 : Number(r.busy_staff)) || 0;
+      let reason = null;
+      if (!available) {
+        const [sh, sm] = String(r.slot_time).split(":").map((v) => parseInt(v, 10) || 0);
+        const slotStart = new Date(p_date + "T" + String(sh).padStart(2, "0") + ":" + String(sm).padStart(2, "0") + ":00");
+        const slotEnd = new Date(slotStart.getTime() + serviceDuration * 60000);
+        const closeDateTime = new Date(p_date + "T" + String(closeH).padStart(2, "0") + ":" + String(closeM).padStart(2, "0") + ":00");
+        if (slotEnd > closeDateTime) {
+          reason = "past_closing";
+        } else if (isToday && slotStart < earliestBookable) {
+          reason = "too_soon";
+        } else if (busyStaff >= staffCount) {
+          reason = "fully_booked";
+        } else if (p_staffkey) {
+          reason = "staff_busy";
+        } else {
+          reason = "unavailable";
+        }
+      }
+      return {
+        date: r.date,
+        staffkey: r.staffkey,
+        slot_time: r.slot_time,
+        available,
+        busy_staff: busyStaff,
+        reason,
+      };
+    });
 
     res.json({
       date: p_date,
       staffkey: p_staffkey,
+      staff_count: staffCount,
       slots: formatted,
     });
   } catch (error) {
@@ -1429,6 +1726,11 @@ exports._customer_reset_password = async (req, res) => {
 
 exports._bookingweb_save = async (req, res) => {
   console.log("Received booking save request:", req.body);
+  // Write transaction for the cap check + save (see checkWriteCap).
+  // Opened once the requested window is known; rolled back on error.
+  let writeTx = null;
+  let writeTxCommitted = false;
+  let releaseSaveLock = null;
 
   try {
     const {
@@ -1445,12 +1747,16 @@ exports._bookingweb_save = async (req, res) => {
       staffname,
       servicename,
       userkey,
-      numbooking
+      numbooking,
+      price
     } = req.body;
 
-    if (!servicekey || !staffkey || !datetime) {
+    if (!servicekey || staffkey === undefined || staffkey === null || staffkey === '' || !datetime) {
       return res.status(400).json({ error: "Missing required fields" });
     }
+
+    // tblbooking.price is NOT NULL with no default (see _booking_save).
+    const bookingPrice = (price === undefined || price === null || price === '') ? 0 : Number(price) || 0;
 
     let resolvedCustomerKey = customerkey && Number(customerkey) > 0 ? Number(customerkey) : null;
     const isUpdating = bookingkey && Number(bookingkey) > 0;
@@ -1586,6 +1892,42 @@ exports._bookingweb_save = async (req, res) => {
     let newBookingKey = isUpdating ? Number(bookingkey) : null;
     let isNewBooking = false;
 
+    // Number of identical bookings this request creates (the owner flow
+    // can ask for more than one); an update always changes one booking.
+    const numBookingsToCreate = isUpdating
+      ? 1
+      : Math.min(Math.max(Number(numbooking) || 1, 1), 10);
+
+    // ✅ Write-side cap check (see checkWriteCap): re-check the cap
+    // inside the same transaction as the write below, so a direct save
+    // cannot overbook a full slot. On rejection nothing is saved.
+    // Serialise saves in this process (see acquireSaveLock): the
+    // MyISAM tables cannot lock, so the mutex is what stops two
+    // simultaneous saves for the last place both getting in.
+    releaseSaveLock = await acquireSaveLock();
+    writeTx = await db.sequelize.transaction({
+      isolationLevel: db.Sequelize.Transaction.ISOLATION_LEVELS.READ_COMMITTED,
+    });
+    const capCheck = await checkWriteCap({
+      transaction: writeTx,
+      staffkey,
+      bookingStart,
+      bookingEnd: bookingEndStr,
+      numBookings: numBookingsToCreate,
+      excludePkey: isUpdating ? Number(bookingkey) : null,
+    });
+    if (!capCheck.ok) {
+      try { await writeTx.rollback(); } catch (_) { /* already rolled back */ }
+      writeTx = null;
+      if (releaseSaveLock) { releaseSaveLock(); releaseSaveLock = null; }
+      return res.status(409).json({
+        error: capCheck.message,
+        reason: capCheck.reason,
+        staff_count: capCheck.staffCount,
+        busy_staff: capCheck.peak,
+      });
+    }
+
     if (isUpdating) {
       // UPDATE existing booking
       console.log('📝 Updating booking:', bookingkey, 'with customerkey:', resolvedCustomerKey);
@@ -1666,7 +2008,13 @@ exports._bookingweb_save = async (req, res) => {
           userkey,
         },
         type: db.sequelize.QueryTypes.UPDATE,
+        transaction: writeTx,
       });
+
+      // ✅ Cap check passed and the row is written — commit the save.
+      await writeTx.commit();
+      writeTxCommitted = true;
+      releaseSaveLock(); releaseSaveLock = null;
 
       newBookingKey = Number(bookingkey);
 
@@ -1792,7 +2140,7 @@ exports._bookingweb_save = async (req, res) => {
       console.log('✨ Creating new booking(s) with customerkey:', resolvedCustomerKey, 'numbooking:', numbooking);
 
       // Validate numbooking is between 1 and 10
-      const numBookingsToCreate = Math.min(Math.max(Number(numbooking) || 1, 1), 10);
+      // (numBookingsToCreate was validated above, before the cap check)
       console.log('📊 Creating', numBookingsToCreate, 'booking(s)');
 
       const createdBookingKeys = [];
@@ -1803,11 +2151,11 @@ exports._bookingweb_save = async (req, res) => {
           INSERT INTO tblbooking 
           (customerkey, servicekey, staffkey, date, datetime, bookingstart, bookingend, 
            customeremail, customerphone,
-           dateactivated, note, customername, staffname, servicename, userkey, createdby)
+           dateactivated, note, customername, staffname, servicename, userkey, createdby, price)
           VALUES 
           (:customerkey, :servicekey, :staffkey, DATE(:datetime), :datetime, :bookingstart, :bookingend, 
            :customeremail, :customerphone,
-           NOW(), :note, :customername, :staffname, :servicename, :userkey, 'customer')
+           NOW(), :note, :customername, :staffname, :servicename, :userkey, 'customer', :price)
         `;
 
         const objstore = await db.sequelize.query(insertQuery, {
@@ -1825,8 +2173,10 @@ exports._bookingweb_save = async (req, res) => {
             staffname,
             servicename,
             userkey,
+            price: bookingPrice,
           },
           type: db.sequelize.QueryTypes.INSERT,
+          transaction: writeTx,
         });
 
         const bookingKey = objstore[0];
@@ -1842,9 +2192,15 @@ exports._bookingweb_save = async (req, res) => {
         "UPDATE tblcustomer SET numbooking = numbooking + :count WHERE pkey = :customerkey",
         {
           replacements: { customerkey: resolvedCustomerKey, count: numBookingsToCreate },
-          type: db.sequelize.QueryTypes.UPDATE
+          type: db.sequelize.QueryTypes.UPDATE,
+          transaction: writeTx,
         }
       );
+
+      // ✅ Cap check passed and the rows are written — commit the save.
+      await writeTx.commit();
+      writeTxCommitted = true;
+      releaseSaveLock(); releaseSaveLock = null;
 
       console.log('✅ Incremented numbooking for customer:', resolvedCustomerKey, 'by', numBookingsToCreate);
 
@@ -1989,6 +2345,10 @@ exports._bookingweb_save = async (req, res) => {
     });
 
   } catch (err) {
+    if (writeTx && !writeTxCommitted) {
+      try { await writeTx.rollback(); } catch (_) { /* already rolled back */ }
+    }
+    if (releaseSaveLock) { releaseSaveLock(); releaseSaveLock = null; }
     console.error("Database Save Error:", err);
     res.status(500).json({ error: "Internal Server Error", details: err.message });
   }
