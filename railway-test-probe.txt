@@ -1,0 +1,2 @@
+Railway deploy probe — salon test copy
+Pushed to verify GitHub push_files works (text + binary round-trip).
