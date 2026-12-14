@@ -23,6 +23,11 @@ function parseAmount(v) {
   return NaN;
 }
 
+function parseOptionalAmount(v) {
+  if (v === undefined || v === null || v === "") return 0;
+  return parseAmount(v);
+}
+
 function validAmount(v) {
   const n = parseAmount(v);
   return Number.isFinite(n) && n > 0;
@@ -52,6 +57,7 @@ async function ensureNotes() {
        pkey INT NOT NULL AUTO_INCREMENT,
        title VARCHAR(200) NOT NULL,
        amount DECIMAL(10,2) NOT NULL,
+       amount2 DECIMAL(10,2) NOT NULL DEFAULT 0,
        note TEXT,
        category VARCHAR(100) NOT NULL,
        note_date DATE NOT NULL,
@@ -61,6 +67,17 @@ async function ensureNotes() {
      ) ENGINE=MyISAM DEFAULT CHARSET=utf8`,
     { type: db.sequelize.QueryTypes.RAW }
   );
+
+  const amount2Column = await db.sequelize.query(
+    "SHOW COLUMNS FROM tblnote LIKE 'amount2'",
+    { type: db.sequelize.QueryTypes.SELECT }
+  );
+  if (amount2Column.length === 0) {
+    await db.sequelize.query(
+      "ALTER TABLE tblnote ADD COLUMN amount2 DECIMAL(10,2) NOT NULL DEFAULT 0 AFTER amount",
+      { type: db.sequelize.QueryTypes.RAW }
+    );
+  }
 }
 
 // Row mapper: amounts as numbers, dates as 'YYYY-MM-DD' strings.
@@ -69,6 +86,7 @@ function mapNote(r) {
     pkey: r.pkey,
     title: r.title,
     amount: toNum(r.amount),
+    amount2: toNum(r.amount2),
     note: r.note,
     category: r.category,
     note_date: r.note_date,
@@ -92,6 +110,10 @@ function validateNote(body, categories) {
   if (!validAmount(body.amount)) {
     return "amount must be a number greater than 0";
   }
+  const amount2 = parseOptionalAmount(body.amount2);
+  if (!Number.isFinite(amount2) || amount2 < 0) {
+    return "amount2 must be a number greater than or equal to 0";
+  }
   if (!isValidDateStr(body.note_date)) {
     return "note_date must be a valid date (YYYY-MM-DD)";
   }
@@ -109,7 +131,7 @@ function validateNote(body, categories) {
 
 async function fetchNoteRow(pkey) {
   const rows = await db.sequelize.query(
-    `SELECT pkey, title, amount, note, category,
+    `SELECT pkey, title, amount, amount2, note, category,
             DATE_FORMAT(note_date, '%Y-%m-%d') AS note_date,
             created_at, updated_at
      FROM tblnote WHERE pkey = :pkey`,
@@ -272,7 +294,7 @@ exports.listNotes = async (req, res) => {
   try {
     await ensureNotes();
     const rows = await db.sequelize.query(
-      `SELECT pkey, title, amount, note, category,
+      `SELECT pkey, title, amount, amount2, note, category,
               DATE_FORMAT(note_date, '%Y-%m-%d') AS note_date,
               created_at, updated_at
        FROM tblnote ORDER BY note_date DESC, pkey DESC`,
@@ -301,12 +323,13 @@ exports.createNote = async (req, res) => {
     const errMsg = validateNote(req.body, await getNoteCategoryNames());
     if (errMsg) return sendError(res, 400, errMsg);
     const result = await db.sequelize.query(
-      `INSERT INTO tblnote (title, amount, note, category, note_date)
-       VALUES (:title, :amount, :note, :category, :note_date)`,
+      `INSERT INTO tblnote (title, amount, amount2, note, category, note_date)
+       VALUES (:title, :amount, :amount2, :note, :category, :note_date)`,
       {
         replacements: {
           title: req.body.title.trim(),
           amount: parseAmount(req.body.amount),
+          amount2: parseOptionalAmount(req.body.amount2),
           note: req.body.note !== undefined ? req.body.note : null,
           category: req.body.category.trim(),
           note_date: req.body.note_date,
@@ -327,13 +350,18 @@ exports.updateNote = async (req, res) => {
     if (errMsg) return sendError(res, 400, errMsg);
     const existing = await fetchNoteRow(req.params.pkey);
     if (!existing) return sendError(res, 404, "Note not found");
+    const amount2 =
+      req.body.amount2 === undefined
+        ? existing.amount2
+        : parseOptionalAmount(req.body.amount2);
     await db.sequelize.query(
-      `UPDATE tblnote SET title=:title, amount=:amount, note=:note,
+      `UPDATE tblnote SET title=:title, amount=:amount, amount2=:amount2, note=:note,
          category=:category, note_date=:note_date WHERE pkey=:pkey`,
       {
         replacements: {
           title: req.body.title.trim(),
           amount: parseAmount(req.body.amount),
+          amount2,
           note: req.body.note !== undefined ? req.body.note : null,
           category: req.body.category.trim(),
           note_date: req.body.note_date,

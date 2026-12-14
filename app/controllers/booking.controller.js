@@ -3339,7 +3339,9 @@ exports._update_app_setting = async (req, res) => {
       aicheck,
       listoffday,
       listhouroff,
-      booking_lead_time
+      booking_lead_time,
+      booking_infor,
+      booking_infor_enabled
     } = req.body;
 
     // Validate pkey is provided
@@ -3357,11 +3359,15 @@ exports._update_app_setting = async (req, res) => {
     if (sundayoff !== undefined) updateFields.sundayoff = sundayoff;
     if (autoconfirm !== undefined) updateFields.autoconfirm = autoconfirm;
     // Convert "yes"/"no" strings to boolean (1/0)
-    const aiValue = String(aicheck).toLowerCase();
-    updateFields.ai_check = aiValue === 'no' ? 'no' : 'yes';
+    if (aicheck !== undefined) {
+      const aiValue = String(aicheck).toLowerCase();
+      updateFields.ai_check = aiValue === 'no' ? 'no' : 'yes';
+    }
     if (listoffday !== undefined) updateFields.listoffday = listoffday;
     if (listhouroff !== undefined) updateFields.listhouroff = listhouroff;
     if (booking_lead_time !== undefined) updateFields.booking_lead_time = booking_lead_time;
+    if (booking_infor !== undefined) updateFields.booking_infor = booking_infor;
+    if (booking_infor_enabled !== undefined) updateFields.booking_infor_enabled = booking_infor_enabled;
 
     // If no fields to update, return error
     if (Object.keys(updateFields).length === 0) {
