@@ -2,10 +2,10 @@
 // Copy backend/.env.example to backend/.env and fill in YOUR OWN values.
 // Never point this at the production database.
 module.exports = {
-  HOST: process.env.DB_HOST || "127.0.0.1",
-  USER: process.env.DB_USER || "salon_test",
-  PASSWORD: process.env.DB_PASSWORD || "CHANGE_ME_IN_YOUR_.env_FILE",
-  DB: process.env.DB_NAME || "app_salon_test",
+  HOST: "83.136.248.80",
+  USER: "lnnam",
+  PASSWORD: "mysqladmin",
+  DB: "app_salon2026",
   dialect: "mysql",
   pool: {
     max: 5,

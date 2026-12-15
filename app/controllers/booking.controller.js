@@ -134,9 +134,12 @@ async function checkWriteCap({ transaction, staffkey, bookingStart, bookingEnd, 
   // direct save used to accept them (a 17:30 save returned 201 and made
   // a booking running to 18:15). bookingEnd is "YYYY-MM-DD HH:MM:SS";
   // endTime "18:00:00" itself is allowed (ends exactly at closing).
-  if (endTime > "18:00:00") {
-    return { ok: false, reason: "past_closing", message: "This time runs past the 18:00 closing time", staffCount, peak: 0 };
-  }
+  // This no longer returns early: the peak / named-staff checks below
+  // still run so the caller learns EVERY reason that applies (an owner
+  // save can be both over the cap AND past closing, and its warning
+  // must mention both). The customer endpoint still rejects on the
+  // first reason in the old priority order (past_closing first).
+  const pastClosing = endTime > "18:00:00";
 
   const exclude = excludePkey ? " AND b.pkey <> :excludePkey" : "";
   const exclude2 = excludePkey ? " AND b2.pkey <> :excludePkey AND b3.pkey <> :excludePkey" : "";
@@ -208,15 +211,24 @@ async function checkWriteCap({ transaction, staffkey, bookingStart, bookingEnd, 
 
   // Decide. The batch of n identical bookings all occupies the same
   // window, so it adds n to the peak; one named staff member cannot take
-  // more than one of them (they would overlap each other).
+  // more than one of them (they would overlap each other). At most one
+  // cap reason (fully_booked / staff_busy) applies; past_closing can
+  // apply on top of it. `reasons` lists every reason that applies, in
+  // the old priority order (past_closing first) so `reason` / `message`
+  // — and therefore the customer endpoint's 409 — are unchanged.
+  const reasons = [];
+  if (pastClosing) {
+    reasons.push({ reason: "past_closing", message: "This time runs past the 18:00 closing time" });
+  }
   if (peak + n > staffCount) {
-    return { ok: false, reason: "fully_booked", message: `This time is fully booked — all ${staffCount} staff are busy at this time`, staffCount, peak };
+    reasons.push({ reason: "fully_booked", message: `This time is fully booked — all ${staffCount} staff are busy at this time` });
+  } else if (namedKey > 0 && n > 1) {
+    reasons.push({ reason: "staff_busy", message: "Cannot book the same staff member for more than one booking at the same time" });
+  } else if (namedBusy > 0) {
+    reasons.push({ reason: "staff_busy", message: "This staff member is already booked at this time" });
   }
-  if (namedKey > 0 && n > 1) {
-    return { ok: false, reason: "staff_busy", message: "Cannot book the same staff member for more than one booking at the same time", staffCount, peak };
-  }
-  if (namedBusy > 0) {
-    return { ok: false, reason: "staff_busy", message: "This staff member is already booked at this time", staffCount, peak };
+  if (reasons.length > 0) {
+    return { ok: false, reason: reasons[0].reason, message: reasons[0].message, reasons, staffCount, peak };
   }
   return { ok: true, staffCount, peak };
 }
@@ -485,11 +497,16 @@ exports._booking_save = async (req, res) => {
       : Math.min(Math.max(Number(numbooking) || 1, 1), 10);
 
     // ✅ Write-side cap check (see checkWriteCap): re-check the cap
-    // inside the same transaction as the write below, so a direct save
-    // cannot overbook a full slot. On rejection nothing is saved.
+    // inside the same transaction as the write below.
     // Serialise saves in this process (see acquireSaveLock): the
     // MyISAM tables cannot lock, so the mutex is what stops two
-    // simultaneous saves for the last place both getting in.
+    // simultaneous saves racing each other.
+    // OWNER OVERRIDE: this is the owner's endpoint, so a fully-booked
+    // slot, a busy named staff member, or a time past closing does NOT
+    // block the save — the booking is saved normally and the success
+    // response carries a warning so the owner app can tell the owner
+    // the situation. The customer endpoint (_bookingweb_save) still
+    // rejects all three with 409.
     releaseSaveLock = await acquireSaveLock();
     writeTx = await db.sequelize.transaction({
       isolationLevel: db.Sequelize.Transaction.ISOLATION_LEVELS.READ_COMMITTED,
@@ -502,16 +519,41 @@ exports._booking_save = async (req, res) => {
       numBookings: numBookingsToCreate,
       excludePkey: isUpdating ? Number(bookingkey) : null,
     });
+    let saveWarning = null;
     if (!capCheck.ok) {
-      try { await writeTx.rollback(); } catch (_) { /* already rolled back */ }
-      writeTx = null;
-      if (releaseSaveLock) { releaseSaveLock(); releaseSaveLock = null; }
-      return res.status(409).json({
-        error: capCheck.message,
-        reason: capCheck.reason,
+      // Owner override: fully_booked / staff_busy / past_closing never
+      // block the owner's save. The warning names EVERY situation that
+      // applies — a save can be both over the cap and past closing, and
+      // the owner must hear about both. `warning` is the cap reason
+      // when there is one, otherwise past_closing; `warnings` lists all
+      // reasons. The owner app shows warning_message and appends
+      // "The booking has been saved."
+      const reasons = capCheck.reasons && capCheck.reasons.length > 0
+        ? capCheck.reasons
+        : [{ reason: capCheck.reason, message: capCheck.message }];
+      const capReason = reasons.find((r) => r.reason !== "past_closing");
+      const pastClosing = reasons.some((r) => r.reason === "past_closing");
+      const sentences = [];
+      if (capReason) {
+        let capMessage = capReason.message;
+        if (capReason.reason === "staff_busy" && staffname && numBookingsToCreate === 1) {
+          capMessage = `${staffname} is already booked at this time`;
+        }
+        sentences.push(capMessage);
+      }
+      if (pastClosing) {
+        sentences.push(capReason
+          ? "This booking is also after closing time"
+          : "This booking is after closing time");
+      }
+      saveWarning = {
+        warning: capReason ? capReason.reason : "past_closing",
+        warnings: reasons.map((r) => r.reason),
+        warning_message: sentences.join(". "),
         staff_count: capCheck.staffCount,
         busy_staff: capCheck.peak,
-      });
+      };
+      console.log('⚠️ Owner override save despite cap:', saveWarning);
     }
 
     if (isUpdating) {
@@ -857,7 +899,11 @@ exports._booking_save = async (req, res) => {
       bookingkey: newBookingKey,
       customerkey: resolvedCustomerKey,
       status: bookingStatus,
-      token: customerToken
+      token: customerToken,
+      // Owner override: present only when the save went over the cap
+      // or past closing (fully_booked / staff_busy / past_closing).
+      // Absent on a normal save.
+      ...(saveWarning || {})
     });
 
   } catch (err) {
@@ -3287,12 +3333,48 @@ exports._add_customer = async (req, res) => {
   }
 };
 
+// Booking announcement message (2026-12-09; renamed to booking_infor
+// 2026-12-09 on the owner's instruction): a message + on/off toggle in
+// Settings, shown as a banner on the customer booking page when enabled.
+// Both columns (booking_infor varchar 5000, booking_infor_enabled
+// tinyint(1) DEFAULT 0) are created here on first settings request so a
+// deploy needs no manual DB step (same self-migrating pattern as tblnote /
+// tblcategory). The information_schema check keeps this safe on old MySQL
+// versions without ADD COLUMN IF EXISTS.
+async function ensureBookingInforColumns() {
+  const cols = await db.sequelize.query(
+    `SELECT COLUMN_NAME FROM information_schema.COLUMNS WHERE TABLE_SCHEMA = DATABASE() AND TABLE_NAME = 'tblsetting' AND COLUMN_NAME IN ('booking_infor', 'booking_infor_enabled')`,
+    { type: db.sequelize.QueryTypes.SELECT }
+  );
+  const have = new Set((cols || []).map((r) => r.COLUMN_NAME));
+  if (!have.has('booking_infor')) {
+    await db.sequelize.query(
+      `ALTER TABLE tblsetting ADD COLUMN booking_infor varchar(5000) DEFAULT NULL`,
+      { type: db.sequelize.QueryTypes.RAW }
+    );
+  }
+  if (!have.has('booking_infor_enabled')) {
+    await db.sequelize.query(
+      `ALTER TABLE tblsetting ADD COLUMN booking_infor_enabled tinyint(1) DEFAULT 0`,
+      { type: db.sequelize.QueryTypes.RAW }
+    );
+  }
+}
+
 // Get app settings (authenticated endpoint)
 // GET /api/booking/setting
 // Headers: { Authorization: "Bearer <token>" }
 exports._get_app_setting = async (req, res) => {
   try {
     console.log('⚙️ Get app settings request');
+
+    // Self-migrate the booking-infor columns; a failure here must not
+    // break reading settings (SELECT * works with or without them).
+    try {
+      await ensureBookingInforColumns();
+    } catch (e) {
+      console.warn('⚠️ Could not ensure booking-infor columns:', e.message);
+    }
 
     // Query all settings from tblsetting
     const settings = await db.sequelize.query(
@@ -3344,6 +3426,14 @@ exports._update_app_setting = async (req, res) => {
       booking_infor_enabled
     } = req.body;
 
+    // Self-migrate the booking-infor columns so the update below does
+    // not fail with "unknown column" on a database that lacks them.
+    try {
+      await ensureBookingInforColumns();
+    } catch (e) {
+      console.warn('⚠️ Could not ensure booking-infor columns:', e.message);
+    }
+
     // Validate pkey is provided
     if (!pkey) {
       return res.status(400).json({
@@ -3359,15 +3449,20 @@ exports._update_app_setting = async (req, res) => {
     if (sundayoff !== undefined) updateFields.sundayoff = sundayoff;
     if (autoconfirm !== undefined) updateFields.autoconfirm = autoconfirm;
     // Convert "yes"/"no" strings to boolean (1/0)
-    if (aicheck !== undefined) {
-      const aiValue = String(aicheck).toLowerCase();
-      updateFields.ai_check = aiValue === 'no' ? 'no' : 'yes';
-    }
+    const aiValue = String(aicheck).toLowerCase();
+    updateFields.ai_check = aiValue === 'no' ? 'no' : 'yes';
     if (listoffday !== undefined) updateFields.listoffday = listoffday;
     if (listhouroff !== undefined) updateFields.listhouroff = listhouroff;
     if (booking_lead_time !== undefined) updateFields.booking_lead_time = booking_lead_time;
+    // Booking announcement message: empty string clears the message.
     if (booking_infor !== undefined) updateFields.booking_infor = booking_infor;
-    if (booking_infor_enabled !== undefined) updateFields.booking_infor_enabled = booking_infor_enabled;
+    // On/off toggle for the message banner (0 = hidden, 1 = shown).
+    // Accepts 1/0, '1'/'0', true/false, 'true'/'false'.
+    if (booking_infor_enabled !== undefined) {
+      const v = booking_infor_enabled;
+      updateFields.booking_infor_enabled =
+        (v === true || v === 1 || v === '1' || String(v).toLowerCase() === 'true') ? 1 : 0;
+    }
 
     // If no fields to update, return error
     if (Object.keys(updateFields).length === 0) {
